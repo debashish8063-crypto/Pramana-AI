@@ -19,7 +19,14 @@ function getInitialTheme(): "light" | "dark" {
   } catch {
     // ignore storage errors
   }
-  return window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  try {
+    if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+      return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+    }
+  } catch {
+    // ignore matchMedia errors
+  }
+  return "light";
 }
 
 export default function App() {

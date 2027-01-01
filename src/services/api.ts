@@ -31,6 +31,12 @@ export function onUnauthorized(handler: () => void) {
   unauthorizedHandler = handler;
 }
 
+const API_BASE = ((import.meta as any).env?.VITE_API_URL || "").replace(/\/+$/, "");
+
+function apiUrl(path: string): string {
+  return `${API_BASE}${path}`;
+}
+
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers || {});
   if (memoryToken) {
@@ -40,7 +46,14 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     headers.set("Content-Type", "application/json");
   }
 
-  const res = await fetch(path, { ...options, headers });
+  let res: Response;
+  try {
+    res = await fetch(apiUrl(path), { ...options, headers });
+  } catch {
+    throw new Error(
+      "Could not reach the Pramana AI backend API. Ensure the backend server is running and VITE_API_URL is set if hosted separately."
+    );
+  }
 
   if (res.status === 401 && memoryToken && !path.startsWith("/api/auth/")) {
     unauthorizedHandler?.();
@@ -50,6 +63,11 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const payload = isJson ? await res.json() : null;
 
   if (!res.ok) {
+    if (!isJson && (res.status === 404 || res.status === 405)) {
+      throw new Error(
+        "Backend API endpoint not found. Static hosts (like GitHub Pages) only serve the frontend — deploy the backend (Node or Python FastAPI) and set VITE_API_URL."
+      );
+    }
     throw new Error(payload?.error || `Request failed (${res.status}).`);
   }
 
@@ -284,7 +302,7 @@ export const api = {
       const headers = new Headers({ "Content-Type": "application/json" });
       if (memoryToken) headers.set("Authorization", `Bearer ${memoryToken}`);
 
-      const res = await fetch("/api/chat/ask", {
+      const res = await fetch(apiUrl("/api/chat/ask"), {
         method: "POST",
         headers,
         signal: params.signal,

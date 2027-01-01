@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { ArrowRight, Moon, Sun } from "lucide-react";
 import { api } from "../services/api.ts";
 import type { User } from "../types/index.ts";
+import authArchitectureCover from "../assets/images/auth_architecture_cover_1798635671561.jpg";
 
 interface AuthScreenProps {
   theme: "light" | "dark";
@@ -257,7 +258,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
       <div className="hidden lg:block lg:col-span-6 relative overflow-hidden bg-zinc-900 min-h-screen">
         <img
-          src="/src/assets/images/auth_architecture_cover_1798635671561.jpg"
+          src={authArchitectureCover}
           alt="Minimalist architectural concrete and glass library atrium"
           referrerPolicy="no-referrer"
           className="absolute inset-0 w-full h-full object-cover"

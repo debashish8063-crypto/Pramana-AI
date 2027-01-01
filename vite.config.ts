@@ -6,6 +6,8 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
   return {
+    // Relative asset URLs prevent blank white pages on subpath hosts like GitHub Pages
+    base: './',
     plugins: [
       react(),
       tailwindcss(),
