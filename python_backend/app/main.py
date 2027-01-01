@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import secrets
 import time
 from collections import Counter
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -406,18 +408,35 @@ def get_audit_logs(user: dict[str, Any] = Depends(get_current_user)) -> dict[str
 
 
 def _serialize_doc(row: Any) -> dict[str, Any]:
+    filename = row["filename"]
+    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else "txt"
+    file_type = ext if ext in {"pdf", "docx", "txt"} else "txt"
+    raw_text = row["raw_text"] or ""
+    version_num = int(row["current_version"] or 1)
+    status = "ready" if row["status"] in {"ready", "indexed"} else row["status"]
     return {
         "id": row["id"],
-        "title": row["title"],
-        "filename": row["filename"],
-        "mimeType": row["mime_type"],
-        "sizeBytes": row["size_bytes"],
+        "userId": row["owner_id"],
+        "orgId": row["org_id"],
+        "workspaceId": row["workspace_id"],
         "visibility": row["visibility"],
-        "status": row["status"],
-        "errorMessage": row["error_message"],
-        "chunkCount": row["chunk_count"],
-        "currentVersion": row["current_version"],
         "sourceType": row["source_type"],
+        "sourceRef": None,
+        "versionNumber": version_num,
+        "docVersionLabel": f"v{version_num}",
+        "title": row["title"],
+        "filename": filename,
+        "fileType": file_type,
+        "fileSize": row["size_bytes"],
+        "mimeType": row["mime_type"],
+        "sha256": hashlib.sha256(raw_text.encode("utf-8")).hexdigest()[:16] if raw_text else "",
+        "status": status,
+        "errorMessage": row["error_message"],
+        "pageCount": max(1, (len(raw_text) // 2500) + 1) if raw_text else 0,
+        "charCount": len(raw_text),
+        "chunkCount": row["chunk_count"],
+        "embeddingModel": settings.embedding_model,
+        "isSample": row["source_type"] == "sample",
         "createdAt": row["created_at"],
         "updatedAt": row["updated_at"],
     }
@@ -498,7 +517,7 @@ async def upload_document(
         INSERT INTO documents (id, org_id, workspace_id, owner_id, title, filename, mime_type, size_bytes, visibility, status, raw_text, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'processing', ?, ?, ?)
         """,
-        (doc_id, user["orgId"], user["defaultWorkspaceId"], user["id"], title, safe_name, file.content_type or "application/octet-stream", len(data), vis, text, now, now),
+        (doc_id, user["orgId"], user["workspaceId"], user["id"], title, safe_name, file.content_type or "application/octet-stream", len(data), vis, text, now, now),
     )
     conn.execute(
         "INSERT INTO document_versions (id, document_id, version_number, content_text, summary, created_by, created_at) VALUES (?, ?, 1, ?, 'Initial upload', ?, ?)",
@@ -509,7 +528,7 @@ async def upload_document(
     try:
         count = _index_document_chunks(doc_id, user["orgId"], user["id"], text)
         conn.execute(
-            "UPDATE documents SET status = 'indexed', chunk_count = ?, error_message = NULL, updated_at = ? WHERE id = ?",
+            "UPDATE documents SET status = 'ready', chunk_count = ?, error_message = NULL, updated_at = ? WHERE id = ?",
             (count, now_iso(), doc_id),
         )
         conn.commit()
@@ -534,7 +553,7 @@ def reindex_document(doc_id: str, user: dict[str, Any] = Depends(require_role("e
         raise HTTPException(status_code=404, detail="Document text is unavailable for reindexing.")
     count = _index_document_chunks(doc_id, user["orgId"], row["owner_id"], row["raw_text"])
     conn.execute(
-        "UPDATE documents SET status = 'indexed', chunk_count = ?, error_message = NULL, updated_at = ? WHERE id = ?",
+        "UPDATE documents SET status = 'ready', chunk_count = ?, error_message = NULL, updated_at = ? WHERE id = ?",
         (count, now_iso(), doc_id),
     )
     conn.commit()
@@ -612,12 +631,26 @@ def delete_document(doc_id: str, user: dict[str, Any] = Depends(require_role("ed
 @app.get("/api/chat/sessions")
 def list_sessions(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
     rows = db().execute(
-        "SELECT * FROM chat_sessions WHERE org_id = ? AND user_id = ? ORDER BY updated_at DESC",
+        """
+        SELECT s.*, COUNT(m.id) AS message_count
+        FROM chat_sessions s
+        LEFT JOIN chat_messages m ON m.session_id = s.id
+        WHERE s.org_id = ? AND s.user_id = ?
+        GROUP BY s.id
+        ORDER BY s.updated_at DESC
+        """,
         (user["orgId"], user["id"]),
     ).fetchall()
     return {
         "sessions": [
-            {"id": r["id"], "title": r["title"], "createdAt": r["created_at"], "updatedAt": r["updated_at"]}
+            {
+                "id": r["id"],
+                "title": r["title"],
+                "documentScopeId": None,
+                "messageCount": r["message_count"],
+                "createdAt": r["created_at"],
+                "updatedAt": r["updated_at"],
+            }
             for r in rows
         ]
     }
@@ -633,7 +666,21 @@ def create_session(body: dict[str, Any] | None = None, user: dict[str, Any] = De
         (sid, user["orgId"], user["id"], title, now, now),
     )
     db().commit()
-    return {"session": {"id": sid, "title": title, "createdAt": now, "updatedAt": now}}
+    return {"session": {"id": sid, "title": title, "documentScopeId": None, "messageCount": 0, "createdAt": now, "updatedAt": now}}
+
+
+@app.post("/api/chat/sessions/{session_id}/clear")
+def clear_session(session_id: str, user: dict[str, Any] = Depends(get_current_user)) -> dict[str, bool]:
+    conn = db()
+    owned = conn.execute(
+        "SELECT id FROM chat_sessions WHERE id = ? AND user_id = ? AND org_id = ?",
+        (session_id, user["id"], user["orgId"]),
+    ).fetchone()
+    if not owned:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    conn.execute("DELETE FROM chat_messages WHERE session_id = ?", (session_id,))
+    conn.commit()
+    return {"ok": True}
 
 
 @app.delete("/api/chat/sessions/{session_id}")
@@ -680,10 +727,11 @@ def get_messages(session_id: str, user: dict[str, Any] = Depends(get_current_use
 def _retrieve_relevant_chunks(org_id: str, user_id: str, question: str, scope_doc_id: str | None = None) -> list[dict[str, Any]]:
     query_vec = embed_texts([question])[0]
     sql = """
-        SELECT c.id, c.document_id, c.chunk_index, c.section_heading, c.content, c.embedding_json, d.title AS document_title
+        SELECT c.id, c.document_id, c.chunk_index, c.section_heading, c.content, c.embedding_json,
+               d.title AS document_title, d.filename, d.source_type, d.current_version
         FROM document_chunks c
         JOIN documents d ON d.id = c.document_id
-        WHERE c.org_id = ? AND d.status = 'indexed' AND (d.visibility = 'workspace' OR d.owner_id = ?)
+        WHERE c.org_id = ? AND d.status IN ('ready', 'indexed') AND (d.visibility = 'workspace' OR d.owner_id = ?)
     """
     params: list[Any] = [org_id, user_id]
     if scope_doc_id:
@@ -697,15 +745,27 @@ def _retrieve_relevant_chunks(org_id: str, user_id: str, question: str, scope_do
         lex = lexical_overlap(question, row["content"])
         score = 0.78 * sem + 0.22 * lex
         if score >= settings.rag_min_score:
+            fname = row["filename"] or "document.txt"
+            ftype = fname.rsplit(".", 1)[-1].lower() if "." in fname else "txt"
+            vnum = int(row["current_version"] or 1)
             scored.append(
                 {
                     "chunkId": row["id"],
                     "documentId": row["document_id"],
                     "documentTitle": row["document_title"],
+                    "filename": fname,
+                    "fileType": ftype,
+                    "sourceType": row["source_type"],
+                    "versionNumber": vnum,
+                    "docVersionLabel": f"v{vnum}",
+                    "pageNumber": 1,
                     "chunkIndex": row["chunk_index"],
                     "sectionHeading": row["section_heading"],
+                    "sectionTitle": row["section_heading"] or None,
                     "content": row["content"],
                     "score": round(score, 4),
+                    "vectorScore": round(sem, 4),
+                    "lexicalScore": round(lex, 4),
                 }
             )
     scored.sort(key=lambda item: item["score"], reverse=True)
@@ -753,11 +813,19 @@ def ask_question(body: dict[str, Any], user: dict[str, Any] = Depends(get_curren
             "citationNumber": idx + 1,
             "documentId": src["documentId"],
             "documentTitle": src["documentTitle"],
+            "filename": src["filename"],
+            "fileType": src["fileType"],
+            "sourceType": src["sourceType"],
+            "versionNumber": src["versionNumber"],
+            "docVersionLabel": src["docVersionLabel"],
+            "pageNumber": src["pageNumber"],
             "chunkId": src["chunkId"],
             "chunkIndex": src["chunkIndex"],
-            "sectionHeading": src["sectionHeading"],
+            "sectionTitle": src["sectionTitle"],
             "excerpt": src["content"][:320],
             "score": src["score"],
+            "vectorScore": src["vectorScore"],
+            "lexicalScore": src["lexicalScore"],
             "citedInAnswer": (idx + 1) in cited_nums,
         }
         for idx, src in enumerate(sources)
@@ -811,35 +879,127 @@ def ask_question(body: dict[str, Any], user: dict[str, Any] = Depends(get_curren
 def dashboard_overview(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
     conn = db()
     org_id = user["orgId"]
-    doc_count = conn.execute("SELECT COUNT(*) FROM documents WHERE org_id = ?", (org_id,)).fetchone()[0]
-    chunk_count = conn.execute("SELECT COALESCE(SUM(chunk_count), 0) FROM documents WHERE org_id = ?", (org_id,)).fetchone()[0]
+    doc_rows = conn.execute("SELECT * FROM documents WHERE org_id = ? ORDER BY updated_at DESC", (org_id,)).fetchall()
+    total_docs = len(doc_rows)
+    ready_docs = sum(1 for r in doc_rows if r["status"] in {"ready", "indexed"})
+    processing_docs = sum(1 for r in doc_rows if r["status"] == "processing")
+    failed_docs = sum(1 for r in doc_rows if r["status"] == "failed")
+    total_chunks = sum(int(r["chunk_count"] or 0) for r in doc_rows)
+    total_bytes = sum(int(r["size_bytes"] or 0) for r in doc_rows)
+    total_pages = sum(max(1, (len(r["raw_text"] or "") // 2500) + 1) if r["raw_text"] else 0 for r in doc_rows)
+
     session_count = conn.execute("SELECT COUNT(*) FROM chat_sessions WHERE org_id = ?", (org_id,)).fetchone()[0]
+    msg_stats = conn.execute(
+        """
+        SELECT COUNT(*) AS cnt, AVG(CASE WHEN grounded = 1 THEN 100.0 ELSE 0.0 END) AS gr,
+               AVG(total_ms) AS avg_lat, AVG(retrieval_ms) AS avg_ret
+        FROM chat_messages m JOIN chat_sessions s ON s.id = m.session_id
+        WHERE s.org_id = ? AND m.role = 'assistant'
+        """,
+        (org_id,),
+    ).fetchone()
     node_count = conn.execute("SELECT COUNT(*) FROM graph_nodes WHERE org_id = ?", (org_id,)).fetchone()[0]
     edge_count = conn.execute("SELECT COUNT(*) FROM graph_edges WHERE org_id = ?", (org_id,)).fetchone()[0]
     memory_count = conn.execute("SELECT COUNT(*) FROM memory_records WHERE org_id = ?", (org_id,)).fetchone()[0]
     workflow_count = conn.execute("SELECT COUNT(*) FROM workflow_runs WHERE org_id = ?", (org_id,)).fetchone()[0]
 
-    recent_docs = [
-        _serialize_doc(r)
-        for r in conn.execute("SELECT * FROM documents WHERE org_id = ? ORDER BY updated_at DESC LIMIT 5", (org_id,)).fetchall()
+    by_type: dict[str, dict[str, int]] = {}
+    for r in doc_rows:
+        ft = r["filename"].rsplit(".", 1)[-1].lower() if "." in r["filename"] else "txt"
+        slot = by_type.setdefault(ft, {"count": 0, "chunks": 0})
+        slot["count"] += 1
+        slot["chunks"] += int(r["chunk_count"] or 0)
+
+    top_docs = [
+        {
+            "id": r["id"],
+            "title": r["title"],
+            "fileType": r["filename"].rsplit(".", 1)[-1].lower() if "." in r["filename"] else "txt",
+            "sourceType": r["source_type"],
+            "docVersionLabel": f"v{int(r['current_version'] or 1)}",
+            "versionNumber": int(r["current_version"] or 1),
+            "chunkCount": int(r["chunk_count"] or 0),
+            "pageCount": max(1, (len(r["raw_text"] or "") // 2500) + 1) if r["raw_text"] else 0,
+            "status": "ready" if r["status"] in {"ready", "indexed"} else r["status"],
+            "visibility": r["visibility"],
+            "updatedAt": r["updated_at"],
+        }
+        for r in doc_rows[:6]
     ]
+
+    recent_inv = [
+        {"id": r["id"], "title": r["title"], "updatedAt": r["updated_at"], "messageCount": r["message_count"]}
+        for r in conn.execute(
+            """
+            SELECT s.id, s.title, s.updated_at, COUNT(m.id) AS message_count
+            FROM chat_sessions s LEFT JOIN chat_messages m ON m.session_id = s.id
+            WHERE s.org_id = ? GROUP BY s.id ORDER BY s.updated_at DESC LIMIT 5
+            """,
+            (org_id,),
+        ).fetchall()
+    ]
+    recent_wf = [
+        {"id": r["id"], "title": r["title"], "templateName": r["template_name"], "status": r["status"], "updatedAt": r["updated_at"]}
+        for r in conn.execute(
+            "SELECT id, title, template_name, status, updated_at FROM workflow_runs WHERE org_id = ? ORDER BY updated_at DESC LIMIT 5",
+            (org_id,),
+        ).fetchall()
+    ]
+
+    today = datetime.now(timezone.utc).date()
+    query_series = []
+    for offset in range(6, -1, -1):
+        day = today - timedelta(days=offset)
+        day_str = day.isoformat()
+        cnt = conn.execute(
+            """
+            SELECT COUNT(*) FROM chat_messages m JOIN chat_sessions s ON s.id = m.session_id
+            WHERE s.org_id = ? AND m.role = 'user' AND substr(m.created_at, 1, 10) = ?
+            """,
+            (org_id, day_str),
+        ).fetchone()[0]
+        query_series.append({"day": day_str, "label": day.strftime("%a"), "count": cnt})
+
     recent_logs = [
-        {"id": r["id"], "action": r["action"], "resourceType": r["resource_type"], "createdAt": r["created_at"]}
-        for r in conn.execute("SELECT id, action, resource_type, created_at FROM audit_logs WHERE org_id = ? ORDER BY created_at DESC LIMIT 8", (org_id,)).fetchall()
+        {
+            "id": r["id"],
+            "action": r["action"],
+            "resourceType": r["resource_type"],
+            "resourceId": r["resource_id"],
+            "summary": f"{r['action']} on {r['resource_type']}",
+            "createdAt": r["created_at"],
+        }
+        for r in conn.execute(
+            "SELECT id, action, resource_type, resource_id, created_at FROM audit_logs WHERE org_id = ? ORDER BY created_at DESC LIMIT 8",
+            (org_id,),
+        ).fetchall()
     ]
+
     return {
         "metrics": {
-            "totalDocuments": doc_count,
-            "totalChunks": chunk_count,
+            "totalDocuments": total_docs,
+            "readyDocuments": ready_docs,
+            "processingDocuments": processing_docs,
+            "failedDocuments": failed_docs,
+            "totalChunks": total_chunks,
+            "totalPages": total_pages,
+            "totalBytes": total_bytes,
+            "totalEntities": node_count,
+            "totalRelationships": edge_count,
+            "totalDecisions": memory_count,
+            "totalWorkflowRuns": workflow_count,
             "totalSessions": session_count,
-            "graphNodes": node_count,
-            "graphEdges": edge_count,
-            "memoryRecords": memory_count,
-            "workflowRuns": workflow_count,
+            "totalQueries": int(msg_stats["cnt"] or 0),
+            "groundedRate": round(float(msg_stats["gr"]), 1) if msg_stats["cnt"] else None,
+            "avgLatencyMs": int(msg_stats["avg_lat"] or 0),
+            "avgRetrievalMs": int(msg_stats["avg_ret"] or 0),
         },
-        "recentDocuments": recent_docs,
+        "docsByType": [{"fileType": k, **v} for k, v in by_type.items()],
+        "topDocs": top_docs,
+        "recentInvestigations": recent_inv,
+        "recentWorkflows": recent_wf,
+        "querySeries": query_series,
         "recentActivity": recent_logs,
-        "activitySeries": [],
     }
 
 
@@ -984,7 +1144,7 @@ def _extract_graph_for_doc(doc_row: Any, org_id: str) -> tuple[int, int]:
 
 @app.post("/api/intelligence/graph/extract-all")
 def extract_all_graphs(user: dict[str, Any] = Depends(require_role("editor"))) -> dict[str, Any]:
-    docs = db().execute("SELECT * FROM documents WHERE org_id = ? AND status = 'indexed'", (user["orgId"],)).fetchall()
+    docs = db().execute("SELECT * FROM documents WHERE org_id = ? AND status IN ('ready', 'indexed')", (user["orgId"],)).fetchall()
     total_nodes = 0
     total_edges = 0
     for d in docs:

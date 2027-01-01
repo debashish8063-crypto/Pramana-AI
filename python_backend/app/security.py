@@ -71,7 +71,7 @@ def serialize_user(row: Any) -> dict[str, Any]:
         "orgId": row["org_id"],
         "orgName": row["org_name"],
         "role": row["role"],
-        "defaultWorkspaceId": row["default_workspace_id"],
+        "workspaceId": row["default_workspace_id"] or "",
     }
 
 

@@ -29,3 +29,11 @@ jobs:
 
       - name: Build production bundle
         run: npm run build
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify Python backend syntax
+        run: python -m py_compile python_backend/app/*.py
