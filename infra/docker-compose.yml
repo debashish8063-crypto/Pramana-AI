@@ -1,0 +1,61 @@
+services:
+  app:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: nexus-ai-app
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      GEMINI_API_KEY: ${GEMINI_API_KEY:?Set GEMINI_API_KEY in .env}
+      JWT_SECRET: ${JWT_SECRET:?Set a 32+ byte random JWT_SECRET in .env}
+      SQLITE_DB_PATH: /app/data/nexus.db
+      LLM_MODEL: gemini-helium
+      EMBEDDING_MODEL: gemini-embedding-2
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
+      # Production adapter targets (used when switching storage/vector providers)
+      POSTGRES_HOST: postgres
+      POSTGRES_DB: ${POSTGRES_DB:-nexus_ai}
+      POSTGRES_USER: ${POSTGRES_USER:-nexus}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      QDRANT_URL: http://qdrant:6333
+    volumes:
+      - nexus_data:/app/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: nexus-ai-postgres
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-nexus_ai}
+      POSTGRES_USER: ${POSTGRES_USER:-nexus}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-nexus} -d ${POSTGRES_DB:-nexus_ai}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  qdrant:
+    image: qdrant/qdrant:v1.12.5
+    container_name: nexus-ai-qdrant
+    ports:
+      - "6333:6333"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    restart: unless-stopped
+
+volumes:
+  nexus_data:
+  postgres_data:
+  qdrant_data:

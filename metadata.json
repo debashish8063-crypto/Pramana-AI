@@ -1,0 +1,6 @@
+{
+  "name": "NEXUS AI — Enterprise Knowledge Assistant",
+  "description": "Upload internal PDF, DOCX, and TXT documents and ask natural-language questions with grounded RAG answers, verifiable source citations, user isolation, and retrieval evaluation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
